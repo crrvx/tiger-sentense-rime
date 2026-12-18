@@ -16,7 +16,7 @@ if arg[7]=="legacy-ranking" and sentence.set_decoder_parameters_for_test then
 end
 sentence.ensure_lexicon(nil);sentence.set_model_enabled(mode~="none")
 local model=sentence.model_status()
-assert(mode=="none" or (model.loaded and model.format=="TCSKNM02"),"required paged model was not loaded")
+assert(mode=="none" or (model.loaded and model.format=="TCSKNM03"),"required fivegram model was not loaded")
 local function canonical(value)
     local kind=type(value)
     if kind=="nil" then return "nil" end
@@ -106,7 +106,7 @@ end
 local learned_modes = ignore_learning_behavior and {false} or {false,true}
 for _,learned in ipairs(learned_modes)do
     for _,duplicate in ipairs({false,true})do
-        sentence.set_allow_duplicate_single({get_option=function()return duplicate end})
+        sentence.apply_auto_select_min_code_length(duplicate and 3 or 0)
         sentence.set_learning_for_test(learned and learning.runtime_index(events,os.time()) or nil,learned and "snapshot" or "")
         local group=tostring(learned).."/"..tostring(duplicate)
         for case,raw in ipairs(samples)do

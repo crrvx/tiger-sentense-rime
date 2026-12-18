@@ -39,19 +39,22 @@ def temporary_tree():
 def isolated_sources(destination):
     shutil.copytree(PACK / "lua", destination / "lua")
     (destination / "tools").mkdir()
-    for name in ("test_tiger_sentence_incremental.lua", "test_rime_contract.lua", "test_sentence_safety.lua", "test_sentence_learning.lua", "test_review_regressions.lua", "test_ngram_reader.lua", "test_memory.lua", "test_lexical_prior.lua", "test_allocation.lua", "test_reverse_lookup.lua"):
+    for name in ("test_tiger_sentence_incremental.lua", "test_rime_contract.lua", "test_sentence_safety.lua", "test_sentence_learning.lua", "test_fragment_selection.lua", "test_adaptive_learning.lua", "test_review_regressions.lua", "test_ngram_reader.lua", "test_memory.lua", "test_lexical_prior.lua", "test_whole_single_reward.lua", "test_auto_select_min_code_length.lua", "test_allocation.lua", "test_key_correction_reuse.lua", "test_early_evidence_gate.lua", "test_empty_commit_correction_off.lua", "test_correction_levels.lua", "test_key_correction_gap.lua", "test_reverse_lookup.lua"):
         source = (ROOT / "tools" / name).read_text(encoding="utf-8")
         # Run the shared suite in the public mirror layout, without copying
         # unrelated TigerClaw tools or any live configuration/model files.
+        source = source.replace("", "")
         (destination / "tools" / name).write_text(source, encoding="utf-8")
     shutil.copy2(ROOT / "tools/model_fixture.lua", destination / "tools/model_fixture.lua")
+    shutil.copy2(ROOT / "tools/test_key_correction.lua", destination / "tools/test_key_correction.lua")
     for pattern in ("*.txt", "*.yaml", "rime.lua"):
         for path in PACK.glob(pattern):
             shutil.copy2(path, destination / path.name)
-    shutil.copy2(ROOT / "tiger_sentence.lexical.bin",
-                 destination / "tiger_sentence.lexical.bin")
-    shutil.copy2(ROOT / "tools/test_high_freq_limit.lua", destination / "tools/test_high_freq_limit.lua")
-    shutil.copy2(ROOT / "tools/test_backspace.lua", destination / "tools/test_backspace.lua")
+    (destination / "models").mkdir()
+    shutil.copy2(PACK / "models/tiger_sentence.lexical.bin",
+                 destination / "models/tiger_sentence.lexical.bin")
+    (destination / "tools/test_high_freq_limit.lua").write_text((ROOT / "tools/test_high_freq_limit.lua").read_text().replace("", ""))
+    (destination / "tools/test_backspace.lua").write_text((ROOT / "tools/test_backspace.lua").read_text().replace("", ""))
 
 
 def execute(lua, root, script, override=None):
@@ -68,13 +71,33 @@ def execute(lua, root, script, override=None):
 def negative_controls(lua, root):
     source = (root / "lua/tiger_sentence.lua").read_text(encoding="utf-8")
     variants = [
+        ('auto-min-filter', 'test_auto_select_min_code_length.lua', '    allow_duplicate_single = allow_duplicate_single and\n        code_length >= lexicon_state.auto_select_min_code_length', '    allow_duplicate_single = allow_duplicate_single', 'implicit eligibility abxy / 乙戊'),
+        ('auto-min-off', 'test_auto_select_min_code_length.lua', '        active_allow_duplicate_single = value > 0', '        active_allow_duplicate_single = true', 'implicit eligibility abxy / 乙戊'),
+        ('auto-min-cache', 'test_auto_select_min_code_length.lua', '        if reset_decode_cache then reset_decode_cache() end', '        -- negative control: cache survives threshold change', 'changed setting did not invalidate correction cache'),
+        ('auto-min-reachability', 'test_auto_select_min_code_length.lua', '                                         code_length >= lexicon_state.auto_select_min_code_length and', '                                         code_length >= 0 and', 'group eligibility bypassed threshold'),
+        ('auto-min-empty-pool', 'test_auto_select_min_code_length.lua', '               #normalize(full_before) >= lexicon_state.auto_select_min_code_length', '               #normalize(full_before) >= 0', 'below-threshold duplicate polluted empty-code confidence'),
+        ('auto-min-evidence', 'test_auto_select_min_code_length.lua', 'state.auto_selection_generation == lexicon_state.auto_selection_generation then return false end', 'true then return false end', 'threshold change retained stale auto-commit evidence'),
+        ("primary-reward-disabled", "test_whole_single_reward.lua",
+         '    canonical_code_reward = 0.0,', '    canonical_code_reward = 2.0,',
+         "primary-code reward must be disabled in production"),
+        ("unrestricted-whole-reward", "test_whole_single_reward.lua",
+         'candidate.whole_single_reward_eligible and', 'candidate.optimal_single and',
+         "whole score delta ujkf N=0"),
+        ("whole-reward-confidence", "test_whole_single_reward.lua",
+         'whole_input_single_character_reward_added,\n', '0.0,\n',
+         "whole reward leaked into confidence"),
         ("partial-ranking-work", "test_allocation.lua",
          'local function evaluate_evidence_state(item)\n',
          'local function evaluate_evidence_state(item)\n    path_isolation_penalty(item)\n',
          "Partial evidence evaluated ranking-only isolation"),
-        ("fusion-pair-cache", "test_allocation.lua",
-         'local score = pair_scores[key]', 'local score = nil',
-         "Fusion recalculated an identical pair in one merge"),
+        ("learned-direct-beam", "test_sentence_learning.lua",
+         'local preserve_direct = learned and has_direct',
+         'local preserve_direct = false',
+         "learned Direct rank prefix must survive beam truncation"),
+        ("learned-direct-prefix", "test_allocation.lua",
+         'suffix_max[i] = math.max(direct[i].score or -math.huge, suffix_max[i + 1] or -math.huge)',
+         'suffix_max[i] = direct[i].score or -math.huge',
+         "Numerical source merge did not preserve the necessary Direct prefix"),
         ("memory-schema-less", "test_memory.lua",
          'if not env or not schema then return end',
          'if not env or not schema then set_memory_profile("balanced"); return end',
@@ -116,6 +139,29 @@ def negative_controls(lua, root):
          "behavior-bearing snapshot mutation was ignored"),
     ]
     variants.extend([
+        ("correction-empty-code-disabled", "test_empty_commit_correction_off.lua",
+         'if correction.enabled or not context:get_option("tiger_sentence_early_commit") or state.suspended then',
+         'if not context:get_option("tiger_sentence_early_commit") or state.suspended then',
+         "correction enabled allowed empty-code commit"),
+        ("correction-empty-code-stale", "test_empty_commit_correction_off.lua",
+         'if correction.enabled or not context:get_option("tiger_sentence_early_commit") or state.suspended then\n        state.empty_code_pending = nil',
+         'if correction.enabled or not context:get_option("tiger_sentence_early_commit") or state.suspended then\n        -- negative control: retained stale proposal',
+         "disabled empty-code retained stale proposal"),
+        ("evidence-before-correction-gate", "test_early_evidence_gate.lua",
+         'local current = decode(full_raw, false, state.committed_text, active_lock(state))',
+         'local current = decode(full_raw, true, state.committed_text, active_lock(state))',
+         "blocked correction built early evidence"),
+        ("evidence-incomplete-gate", "test_early_evidence_gate.lua",
+         '        if current.correction_incomplete or\n            (current[1]',
+         '        if false or\n            (current[1]',
+         "incomplete correction built early evidence"),
+        ("correction-prefix-view", "test_key_correction_reuse.lua",
+         '        "\\tv3:" .. correction.profile',
+         '        "\\t" .. (required or "") .. "\\tv3:" .. correction.profile',
+         "required prefix launched a second search"),
+        ("correction-incomplete-prefix", "test_key_correction_reuse.lua",
+         'safe = math.min(safe, cache.complete_through or floor)',
+         'safe = common', "reused an incomplete bucket"),
         ("tail-backspace-reset", "test_backspace.lua",
          'if not reuse_tail then reset_decode_cache() end', 'reset_decode_cache()',
          "Tail Backspace rebuilt the locked lattice"),
@@ -148,14 +194,42 @@ def negative_controls(lua, root):
         print(json.dumps({"negative_control": name, "status": "detected"}), flush=True)
     # Helper-module mutants run in this owned copy only and are always restored.
     helpers = [
+        ("fragment-whole-pair", "tiger_sentence_learning.lua", "test_fragment_selection.lua",
+         'if floor == 0 and #raw <= 128 and #chars(selected.text) == 2 and static(selected.text) then',
+         'if false and floor == 0 and #raw <= 128 and #chars(selected.text) == 2 and static(selected.text) then',
+         "standalone two-character choice records whole phrase only"),
+        ("corrected-planner", "tiger_sentence_learning.lua", "test_fragment_selection.lua",
+         '(before_is_corrected and 0 or projected_reward(index,raw,before,events,levels))',
+         '(false and 0 or projected_reward(index,raw,before,events,levels))',
+         "corrected planner must use actual final score without projected reward"),
+        ("retired-pair-window", "tiger_sentence_learning.lua", "test_fragment_selection.lua",
+         'text_store.parse(data, valid_event, function(e) return not M.is_legacy_mode(e.mode) end)',
+         'text_store.parse(data, valid_event)',
+         "legacy rows do not evict ordinary history from the 10000-event window"),
+        ("correction-d89-default", "tiger_sentence_correction.lua", "test_key_correction_gap.lua",
+         'A={seeds=8,one=16,two=8,steps=4096,delta_one=8,delta_two=9}',
+         'A={seeds=8,one=16,two=8,steps=4096}',
+         "default D89 thresholds missing"),
+        ("correction-gap-cutoff", "tiger_sentence_correction.lua", "test_key_correction_gap.lua",
+         'if items[i].score < cutoff then break end',
+         'if false then break end', "wrong independent budget cutoffs"),
+        ("correction-gap-optional", "tiger_sentence_correction.lua", "test_key_correction_gap.lua",
+         'local delta = profile.delta_one\n        if budget == 2 then delta = profile.delta_two end',
+         'local delta = budget == 1 and profile.delta_one or profile.delta_two',
+         "nil single gap inherited double cutoff"),
+        ("correction-strength-cost", "tiger_sentence_correction.lua", "test_correction_levels.lua",
+         'M.level_penalties = {weak=8, medium=6, strong=4}',
+         'M.level_penalties = {weak=4, medium=6, strong=8}',
+         "wrong level penalty"),
         ("memory-learning-cap", "tiger_sentence_learning.lua", "test_memory.lua",
          'local MATERIALIZED_CODE_LIMIT = 256', 'local MATERIALIZED_CODE_LIMIT = 10000',
          "materialized learning cache is unbounded"),
         ("learning-window", "tiger_sentence_learning.lua", "test_review_regressions.lua",
          'for i = lo, math.min(#codes, lo + 63) do', 'for i = lo, math.min(#codes, lo + 64) do',
          "equal code no longer consumes the 64-slot window"),
-        ("observed-zero", "tiger_sentence_ngram.lua", "test_ngram_reader.lua",
-         'return columns[1][cached], columns[2][cached], columns[3][cached]', 'return columns[1][cached], columns[2][cached], columns[2][cached] ~= 0',
+        ("observed-zero", "tiger_sentence_fivegram.lua", "test_ngram_reader.lua",
+         'local _,_,observed=lookup(2,history,1,right)\n            return observed',
+         'local p,_,observed=lookup(2,history,1,right)\n            return observed and p ~= header.quant[2].pmin',
          "zero-valued observed record was confused with missing"),
     ]
     for name, module, script, before, after, expected in helpers:
@@ -187,7 +261,7 @@ def main():
     lua = str(Path(lua).resolve())
     with temporary_tree() as root:
         isolated_sources(root)
-        for script in ("test_tiger_sentence_incremental.lua", "test_rime_contract.lua", "test_sentence_safety.lua", "test_sentence_learning.lua", "test_review_regressions.lua", "test_ngram_reader.lua", "test_memory.lua", "test_lexical_prior.lua", "test_allocation.lua", "test_reverse_lookup.lua"):
+        for script in ("test_tiger_sentence_incremental.lua", "test_rime_contract.lua", "test_sentence_safety.lua", "test_sentence_learning.lua", "test_fragment_selection.lua", "test_adaptive_learning.lua", "test_review_regressions.lua", "test_ngram_reader.lua", "test_memory.lua", "test_lexical_prior.lua", "test_whole_single_reward.lua", "test_auto_select_min_code_length.lua", "test_allocation.lua", "test_key_correction_reuse.lua", "test_early_evidence_gate.lua", "test_empty_commit_correction_off.lua", "test_correction_levels.lua", "test_key_correction_gap.lua", "test_reverse_lookup.lua"):
             result = execute(lua, root, script)
             print(result.stdout, end="", flush=True)
             result.check_returncode()
@@ -196,6 +270,11 @@ def main():
         result.check_returncode()
         result = execute(lua, root, "test_backspace.lua")
         print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        result = subprocess.run([lua, str(root / "tools/test_key_correction.lua"), str(root), str(root)],
+                                text=True, capture_output=True, timeout=120)
+        print(result.stdout, end="", flush=True)
+        if result.returncode: print(result.stderr, end="")
         result.check_returncode()
         if args.negative_control:
             negative_controls(lua, root)
